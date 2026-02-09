@@ -19,8 +19,9 @@
         <RepositoryUrl>https://github.com/interface95/MinimalEndpoints</RepositoryUrl>
         <PackageProjectUrl>https://github.com/interface95/MinimalEndpoints</PackageProjectUrl>
 
-        <!-- Pack as analyzer -->
+        <!-- Pack as analyzer — DLL goes to analyzers/dotnet/cs/, NOT lib/ -->
         <IncludeBuildOutput>false</IncludeBuildOutput>
+        <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
         <DevelopmentDependency>true</DevelopmentDependency>
     </PropertyGroup>
 
@@ -40,5 +41,14 @@
          It discovers types by metadata name strings at compile-time. -->
 
 
+
+    <!-- Pack Generator DLL into analyzers/dotnet/cs/ so it's loaded as a Roslyn analyzer -->
+    <Target Name="_AddAnalyzersToOutput" AfterTargets="Build">
+        <ItemGroup>
+            <Content Include="$(TargetPath)"
+                     Pack="true"
+                     PackagePath="analyzers/dotnet/cs" />
+        </ItemGroup>
+    </Target>
 
 </Project>
