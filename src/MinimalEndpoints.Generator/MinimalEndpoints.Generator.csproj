@@ -42,13 +42,13 @@
 
 
 
-    <!-- Pack Generator DLL into analyzers/dotnet/cs/ so it's loaded as a Roslyn analyzer -->
-    <Target Name="_AddAnalyzersToOutput" AfterTargets="Build">
-        <ItemGroup>
-            <Content Include="$(TargetPath)"
-                     Pack="true"
-                     PackagePath="analyzers/dotnet/cs" />
-        </ItemGroup>
-    </Target>
+    <!-- Pack Generator DLL into analyzers/dotnet/cs/ so it's loaded as a Roslyn analyzer.
+         Using static None item instead of Target to work with no-build pack in CI. -->
+    <ItemGroup>
+        <None Include="$(OutputPath)/MinimalEndpoints.Generator.dll"
+              Pack="true"
+              PackagePath="analyzers/dotnet/cs"
+              Visible="false" />
+    </ItemGroup>
 
 </Project>
