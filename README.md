@@ -16,6 +16,7 @@ A compile-time source generator for ASP.NET Core that auto-registers Minimal API
 | **Zero reflection** | Everything is resolved at compile time via Roslyn incremental source generator |
 | **Multiple overloads** | Generated `MapApiEndpoints` supports both `WebApplication` and `IEndpointRouteBuilder` |
 | **DI lifecycle control** | Singleton (default), Scoped, or Transient per-endpoint |
+| **Method-level attributes** | `[HttpGet/Post/Put/Delete/Patch]` + optional `[RoutePrefix]` on static methods — no `Register` override needed |
 
 | 功能 | 说明 |
 |------|------|
@@ -25,6 +26,7 @@ A compile-time source generator for ASP.NET Core that auto-registers Minimal API
 | **零反射** | 全部在编译时通过 Roslyn 增量 Source Generator 解析 |
 | **多重载** | 生成的 `MapApiEndpoints` 同时支持 `WebApplication` 和 `IEndpointRouteBuilder` |
 | **DI 生命周期** | 支持 Singleton（默认）、Scoped、Transient 逐端点控制 |
+| **方法级特性** | 静态方法上使用 `[HttpGet/Post/Put/Delete/Patch]`，可选 `[RoutePrefix]`，无需重写 `Register` |
 
 ---
 
@@ -83,6 +85,32 @@ app.Run();
 That's it! All endpoints are discovered and registered at compile time.
 
 就这样！所有端点在编译时自动发现并注册。
+
+### Method-attribute routing / 方法级特性路由
+
+For simple endpoints, place HTTP method attributes on `public static` methods. ASP.NET Core still owns parameter binding (`[FromBody]`, `[AsParameters]`, DI services, `CancellationToken`, etc.).
+
+简单端点可以直接在 `public static` 方法上标注 HTTP 动词特性；参数绑定仍交给 ASP.NET Core 处理。
+
+```csharp
+using Microsoft.AspNetCore.Http;
+using MinimalEndpoints.Abstractions;
+
+[RoutePrefix("/api/items")]
+public class ItemEndpoints
+{
+    [HttpGet("")]
+    public static IResult List() => Results.Ok();
+
+    [HttpGet("{id:int}")]
+    public static IResult Get(int id) => Results.Ok(new { id });
+
+    [HttpPost("")]
+    public static IResult Create([Microsoft.AspNetCore.Mvc.FromBody] ItemDto dto) => Results.Created("/api/items/1", dto);
+}
+```
+
+If a file also imports MVC attributes such as `Microsoft.AspNetCore.Mvc.HttpGetAttribute`, fully qualify the MinimalEndpoints HTTP attributes or use aliases to avoid ambiguous attribute names.
 
 ---
 
