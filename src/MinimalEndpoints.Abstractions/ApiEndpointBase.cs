@@ -4,5 +4,7 @@ namespace MinimalEndpoints.Abstractions;
 
 public abstract class ApiEndpointBase : IApiEndpoint
 {
-    public abstract void Register(IEndpointRouteBuilder routes);
+    public virtual void Register(IEndpointRouteBuilder routes)
+    {
+    }
 }
