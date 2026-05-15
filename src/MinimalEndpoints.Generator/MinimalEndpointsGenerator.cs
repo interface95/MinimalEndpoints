@@ -4,6 +4,7 @@ using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 
@@ -12,10 +13,26 @@ namespace MinimalEndpoints.Generator;
 [Generator]
 public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
 {
+#pragma warning disable RS2008 // This project does not ship analyzer diagnostics; ME0001 is a source-generator usage warning.
+    private static readonly DiagnosticDescriptor AmbiguousRouteMethodDescriptor = new(
+        id: "ME0001",
+        title: "Method-level route handler is ambiguous",
+        messageFormat: "Method-level route handler '{0}.{1}' is overloaded; rename the method or use manual Register routing",
+        category: "MinimalEndpoints",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+#pragma warning restore RS2008
+
     private const string OptionsAttributeMetadataName = "MinimalEndpoints.Abstractions.ApiEndpointsOptionsAttribute";
     private const string EndpointAttributeMetadataName = "MinimalEndpoints.Abstractions.ApiEndpointAttribute";
     private const string DefaultBaseTypeMetadataName = "MinimalEndpoints.Abstractions.ApiEndpointBase";
     private const string DefaultInterfaceTypeMetadataName = "MinimalEndpoints.Abstractions.IApiEndpoint";
+    private const string RoutePrefixAttributeMetadataName = "MinimalEndpoints.Abstractions.RoutePrefixAttribute";
+    private const string HttpGetAttributeMetadataName = "MinimalEndpoints.Abstractions.HttpGetAttribute";
+    private const string HttpPostAttributeMetadataName = "MinimalEndpoints.Abstractions.HttpPostAttribute";
+    private const string HttpPutAttributeMetadataName = "MinimalEndpoints.Abstractions.HttpPutAttribute";
+    private const string HttpDeleteAttributeMetadataName = "MinimalEndpoints.Abstractions.HttpDeleteAttribute";
+    private const string HttpPatchAttributeMetadataName = "MinimalEndpoints.Abstractions.HttpPatchAttribute";
 
     private enum EndpointLifetime
     {
@@ -32,7 +49,7 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
 
         var candidateTypes = context.SyntaxProvider
             .CreateSyntaxProvider(
-                predicate: static (node, _) => node is ClassDeclarationSyntax cds && (cds.BaseList is not null || cds.AttributeLists.Count > 0),
+                predicate: static (node, _) => node is ClassDeclarationSyntax cds && IsCandidateClass(cds),
                 transform: static (ctx, ct) =>
                 {
                     var cds = (ClassDeclarationSyntax)ctx.Node;
@@ -59,10 +76,23 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
             });
     }
 
+    private static bool IsCandidateClass(ClassDeclarationSyntax cds)
+    {
+        return cds.BaseList is not null ||
+               cds.AttributeLists.Count > 0 ||
+               cds.Members.OfType<MethodDeclarationSyntax>().Any(m => m.AttributeLists.Count > 0);
+    }
+
     private static GeneratorOptions ReadOptions(Compilation compilation)
     {
         var optionsAttr = compilation.GetTypeByMetadataName(OptionsAttributeMetadataName);
         var endpointAttr = compilation.GetTypeByMetadataName(EndpointAttributeMetadataName);
+        var routePrefixAttr = compilation.GetTypeByMetadataName(RoutePrefixAttributeMetadataName);
+        var httpGetAttr = compilation.GetTypeByMetadataName(HttpGetAttributeMetadataName);
+        var httpPostAttr = compilation.GetTypeByMetadataName(HttpPostAttributeMetadataName);
+        var httpPutAttr = compilation.GetTypeByMetadataName(HttpPutAttributeMetadataName);
+        var httpDeleteAttr = compilation.GetTypeByMetadataName(HttpDeleteAttributeMetadataName);
+        var httpPatchAttr = compilation.GetTypeByMetadataName(HttpPatchAttributeMetadataName);
         var webApplication = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Builder.WebApplication");
         var endpointRouteBuilder = compilation.GetTypeByMetadataName("Microsoft.AspNetCore.Routing.IEndpointRouteBuilder");
 
@@ -133,6 +163,12 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
 
         return new GeneratorOptions(
             EndpointAttribute: endpointAttr,
+            RoutePrefixAttribute: routePrefixAttr,
+            HttpGetAttribute: httpGetAttr,
+            HttpPostAttribute: httpPostAttr,
+            HttpPutAttribute: httpPutAttr,
+            HttpDeleteAttribute: httpDeleteAttr,
+            HttpPatchAttribute: httpPatchAttr,
             BaseType: baseType,
             InterfaceType: interfaceType,
             WebApplication: webApplication,
@@ -166,8 +202,9 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
 
         var matchesBase = options.BaseType is not null && InheritsFrom(type, options.BaseType);
         var matchesInterface = options.InterfaceType is not null && Implements(type, options.InterfaceType);
+        var methodRoutes = CollectMethodRoutes(type, options);
 
-        if (!isMarked && !matchesBase && !matchesInterface)
+        if (!isMarked && !matchesBase && !matchesInterface && methodRoutes.Routes.IsEmpty && methodRoutes.InvalidRoutes.IsEmpty)
             return null;
 
         var lifetime = options.DefaultLifetime;
@@ -187,7 +224,128 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
             Lifetime: lifetime,
             Order: order,
             HasRegisterWebApplication: registerKinds.HasRegisterWebApplication,
-            HasRegisterEndpointRouteBuilder: registerKinds.HasRegisterEndpointRouteBuilder);
+            HasRegisterEndpointRouteBuilder: registerKinds.HasRegisterEndpointRouteBuilder,
+            MethodRoutes: methodRoutes.Routes,
+            InvalidRoutes: methodRoutes.InvalidRoutes);
+    }
+
+    private static MethodRouteCollection CollectMethodRoutes(INamedTypeSymbol type, GeneratorOptions options)
+    {
+        var verbs = new[]
+        {
+            new HttpVerb(options.HttpGetAttribute, "Get"),
+            new HttpVerb(options.HttpPostAttribute, "Post"),
+            new HttpVerb(options.HttpPutAttribute, "Put"),
+            new HttpVerb(options.HttpDeleteAttribute, "Delete"),
+            new HttpVerb(options.HttpPatchAttribute, "Patch")
+        };
+
+        if (verbs.All(v => v.AttributeType is null))
+            return new MethodRouteCollection(ImmutableArray<MethodRoute>.Empty, ImmutableArray<InvalidMethodRoute>.Empty);
+
+        var prefix = GetRoutePrefix(type, options.RoutePrefixAttribute);
+        var routes = new List<MethodRoute>();
+        var invalidRoutes = new List<InvalidMethodRoute>();
+        var publicStaticMethodCounts = type.GetMembers()
+            .OfType<IMethodSymbol>()
+            .Where(IsPublicStaticOrdinaryNonGenericMethod)
+            .GroupBy(method => method.Name, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+
+        foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
+        {
+            if (!IsSupportedRouteMethod(method))
+                continue;
+
+            var matchingVerbs = GetMatchingVerbs(method, verbs).ToArray();
+            if (matchingVerbs.Length == 0)
+                continue;
+
+            if (matchingVerbs.Length != 1)
+                continue;
+
+            if (publicStaticMethodCounts.TryGetValue(method.Name, out var overloadCount) && overloadCount > 1)
+            {
+                invalidRoutes.Add(new InvalidMethodRoute(type.Name, method.Name));
+                continue;
+            }
+
+            var (verb, pattern) = matchingVerbs[0];
+            routes.Add(new MethodRoute(
+                HttpMethod: verb,
+                Pattern: CombinePrefix(prefix, pattern),
+                MethodName: method.Name,
+                SortKey: GetSourceSortKey(method)));
+        }
+
+        return new MethodRouteCollection(
+            routes
+            .OrderBy(route => route.SortKey)
+            .ThenBy(route => route.MethodName, StringComparer.Ordinal)
+                .ToImmutableArray(),
+            invalidRoutes
+                .Distinct()
+                .ToImmutableArray());
+    }
+
+    private static string? GetRoutePrefix(INamedTypeSymbol type, INamedTypeSymbol? routePrefixAttribute)
+    {
+        var attr = GetAttribute(type, routePrefixAttribute);
+        if (attr is { ConstructorArguments.Length: > 0 } && attr.ConstructorArguments[0].Value is string prefix)
+            return prefix;
+
+        return null;
+    }
+
+    private static bool IsSupportedRouteMethod(IMethodSymbol method)
+    {
+        return IsPublicStaticOrdinaryNonGenericMethod(method);
+    }
+
+    private static bool IsPublicStaticOrdinaryNonGenericMethod(IMethodSymbol method)
+    {
+        return method.IsStatic &&
+               !method.IsGenericMethod &&
+               method.DeclaredAccessibility == Accessibility.Public &&
+               method.MethodKind == MethodKind.Ordinary;
+    }
+
+    private static IEnumerable<(string Verb, string Pattern)> GetMatchingVerbs(IMethodSymbol method, HttpVerb[] verbs)
+    {
+        foreach (var verb in verbs)
+        {
+            if (verb.AttributeType is null)
+                continue;
+
+            var attr = GetAttribute(method, verb.AttributeType);
+            if (attr is { ConstructorArguments.Length: > 0 } && attr.ConstructorArguments[0].Value is string pattern)
+                yield return (verb.MethodName, pattern);
+        }
+    }
+
+    private static int GetSourceSortKey(IMethodSymbol method)
+    {
+        var location = method.Locations.FirstOrDefault(l => l.IsInSource);
+        return location?.SourceSpan.Start ?? int.MaxValue;
+    }
+
+    private static string CombinePrefix(string? prefix, string pattern)
+    {
+        if (string.IsNullOrEmpty(prefix))
+            return pattern;
+
+        var trimmedPrefix = prefix!.TrimEnd('/');
+        if (trimmedPrefix.Length == 0 && prefix.StartsWith("/", StringComparison.Ordinal))
+            trimmedPrefix = "/";
+
+        if (string.IsNullOrEmpty(pattern))
+            return trimmedPrefix;
+
+        var normalizedPattern = pattern.StartsWith("/", StringComparison.Ordinal) ? pattern : "/" + pattern;
+        if (trimmedPrefix == "/")
+            return normalizedPattern;
+
+        return trimmedPrefix + normalizedPattern;
     }
 
     private static AttributeData? GetAttribute(INamedTypeSymbol type, INamedTypeSymbol? attrType)
@@ -196,6 +354,17 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
             return null;
 
         foreach (var a in type.GetAttributes())
+        {
+            if (SymbolEqualityComparer.Default.Equals(a.AttributeClass, attrType))
+                return a;
+        }
+
+        return null;
+    }
+
+    private static AttributeData? GetAttribute(IMethodSymbol method, INamedTypeSymbol attrType)
+    {
+        foreach (var a in method.GetAttributes())
         {
             if (SymbolEqualityComparer.Default.Equals(a.AttributeClass, attrType))
                 return a;
@@ -265,10 +434,23 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
 
         var canEmitMap = emitWebApp || emitRouteBuilder;
 
+        foreach (var invalidRoute in endpoints.SelectMany(endpoint => endpoint.InvalidRoutes).Distinct())
+        {
+            context.ReportDiagnostic(Diagnostic.Create(
+                AmbiguousRouteMethodDescriptor,
+                Location.None,
+                invalidRoute.TypeName,
+                invalidRoute.MethodName));
+        }
+
         var ordered = endpoints
+            .GroupBy(e => e.TypeName, StringComparer.Ordinal)
+            .Select(g => g.First())
             .OrderBy(e => e.Order)
             .ThenBy(e => e.TypeName, StringComparer.Ordinal)
             .ToArray();
+
+        var hasMethodRoutes = ordered.Any(ep => !ep.MethodRoutes.IsDefaultOrEmpty);
 
         var needsWebApplicationUsingForRouteBuilderCast =
             emitRouteBuilder &&
@@ -278,7 +460,7 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
         sb.AppendLine("// <auto-generated/>");
         sb.AppendLine("using System;");
         sb.AppendLine("using Microsoft.Extensions.DependencyInjection;");
-        if (emitWebApp || needsWebApplicationUsingForRouteBuilderCast)
+        if (emitWebApp || needsWebApplicationUsingForRouteBuilderCast || hasMethodRoutes)
             sb.AppendLine("using Microsoft.AspNetCore.Builder;");
         if (emitRouteBuilder)
             sb.AppendLine("using Microsoft.AspNetCore.Routing;");
@@ -293,6 +475,9 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
         sb.AppendLine("        {");
         foreach (var ep in ordered)
         {
+            if (!ep.NeedsInstanceRegistration)
+                continue;
+
             var reg = ep.Lifetime switch
             {
                 EndpointLifetime.Scoped => "AddScoped",
@@ -312,9 +497,15 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
                 sb.Append("        public static void ").Append(options.MapMethodName)
                     .AppendLine("(this IEndpointRouteBuilder routes)");
                 sb.AppendLine("        {");
-                sb.AppendLine("            var sp = routes.ServiceProvider;");
+                if (ordered.Any(ep => ep.NeedsRouteBuilderServiceProvider))
+                    sb.AppendLine("            var sp = routes.ServiceProvider;");
                 foreach (var ep in ordered)
                 {
+                    AppendMethodRoutes(sb, ep, "routes");
+
+                    if (!ep.NeedsRouteBuilderServiceProvider)
+                        continue;
+
                     sb.AppendLine("            {");
                     sb.Append("                var endpoint = sp.GetRequiredService<").Append(ep.TypeName).AppendLine(">();");
                     if (ep.HasRegisterEndpointRouteBuilder)
@@ -341,9 +532,15 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
                 sb.Append("        public static void ").Append(options.MapMethodName)
                     .AppendLine("(this WebApplication app)");
                 sb.AppendLine("        {");
-                sb.AppendLine("            var sp = app.Services;");
+                if (ordered.Any(ep => ep.NeedsWebApplicationServiceProvider))
+                    sb.AppendLine("            var sp = app.Services;");
                 foreach (var ep in ordered)
                 {
+                    AppendMethodRoutes(sb, ep, "app");
+
+                    if (!ep.NeedsWebApplicationServiceProvider)
+                        continue;
+
                     sb.AppendLine("            {");
                     sb.Append("                var endpoint = sp.GetRequiredService<").Append(ep.TypeName).AppendLine(">();");
                     if (ep.HasRegisterWebApplication)
@@ -370,6 +567,29 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
         context.AddSource($"{options.GeneratedClassName}.g.cs", SourceText.From(sb.ToString(), Encoding.UTF8));
     }
 
+    private static void AppendMethodRoutes(StringBuilder sb, EndpointInfo endpoint, string routeBuilderVariable)
+    {
+        foreach (var route in endpoint.MethodRoutes)
+        {
+            sb.Append("            ")
+                .Append(routeBuilderVariable)
+                .Append(".Map")
+                .Append(route.HttpMethod)
+                .Append('(')
+                .Append(SymbolDisplay.FormatLiteral(route.Pattern, quote: true))
+                .Append(", ")
+                .Append(endpoint.TypeName)
+                .Append('.')
+                .Append(EscapeIdentifier(route.MethodName))
+                .AppendLine(");");
+        }
+    }
+
+    private static string EscapeIdentifier(string identifier)
+    {
+        return SyntaxFacts.GetKeywordKind(identifier) == SyntaxKind.None ? identifier : "@" + identifier;
+    }
+
     private static (bool HasRegisterWebApplication, bool HasRegisterEndpointRouteBuilder) GetRegisterKinds(
         INamedTypeSymbol type,
         INamedTypeSymbol? webApplication,
@@ -390,6 +610,12 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
 
     private readonly record struct GeneratorOptions(
         INamedTypeSymbol? EndpointAttribute,
+        INamedTypeSymbol? RoutePrefixAttribute,
+        INamedTypeSymbol? HttpGetAttribute,
+        INamedTypeSymbol? HttpPostAttribute,
+        INamedTypeSymbol? HttpPutAttribute,
+        INamedTypeSymbol? HttpDeleteAttribute,
+        INamedTypeSymbol? HttpPatchAttribute,
         INamedTypeSymbol? BaseType,
         INamedTypeSymbol? InterfaceType,
         INamedTypeSymbol? WebApplication,
@@ -407,5 +633,28 @@ public sealed class MinimalEndpointsGenerator : IIncrementalGenerator
         EndpointLifetime Lifetime,
         int Order,
         bool HasRegisterWebApplication,
-        bool HasRegisterEndpointRouteBuilder);
+        bool HasRegisterEndpointRouteBuilder,
+        ImmutableArray<MethodRoute> MethodRoutes,
+        ImmutableArray<InvalidMethodRoute> InvalidRoutes)
+    {
+        public bool NeedsInstanceRegistration => HasRegisterWebApplication || HasRegisterEndpointRouteBuilder;
+
+        public bool NeedsRouteBuilderServiceProvider => HasRegisterEndpointRouteBuilder || HasRegisterWebApplication;
+
+        public bool NeedsWebApplicationServiceProvider => NeedsInstanceRegistration;
+    }
+
+    private readonly record struct MethodRoute(
+        string HttpMethod,
+        string Pattern,
+        string MethodName,
+        int SortKey);
+
+    private readonly record struct InvalidMethodRoute(string TypeName, string MethodName);
+
+    private readonly record struct MethodRouteCollection(
+        ImmutableArray<MethodRoute> Routes,
+        ImmutableArray<InvalidMethodRoute> InvalidRoutes);
+
+    private readonly record struct HttpVerb(INamedTypeSymbol? AttributeType, string MethodName);
 }
