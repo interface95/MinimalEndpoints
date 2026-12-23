@@ -4,9 +4,9 @@ using Microsoft.AspNetCore.Routing;
 namespace SampleWebApi.Endpoints;
 
 /// <summary>
-/// 天气端点示例 — 演示 Scoped 生命周期和排序 / Weather endpoint — demonstrates Scoped lifetime and ordering
+/// 天气端点示例 — 演示注册顺序 / Weather endpoint — demonstrates ordering
 /// </summary>
-[ApiEndpoint(Lifetime = EndpointLifetime.Scoped, Order = 10)]
+[ApiEndpoint(Order = 10)]
 public class WeatherEndpoint : ApiEndpointBase
 {
     private static readonly string[] Summaries =
