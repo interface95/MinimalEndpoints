@@ -8,6 +8,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
@@ -16,22 +19,35 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
 
-    steps:
-    - uses: actions/checkout@v4
+    env:
+      VERSION: 0.0.0-ci
 
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    # The SDK comes from global.json; 8.0.x provides the runtime that the tests target.
     - name: Setup .NET
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
       with:
         dotnet-version: '8.0.x'
+        global-json-file: global.json
 
     - name: Restore
       run: dotnet restore
 
     - name: Build
-      run: dotnet build --no-restore --configuration Release
+      run: dotnet build --no-restore --configuration Release -p:Version="$VERSION"
 
     - name: Test
       run: dotnet test --no-build --configuration Release --verbosity normal
+
+    - name: Pack
+      run: |
+        dotnet pack src/MinimalEndpoints.Abstractions/MinimalEndpoints.Abstractions.csproj --no-build --configuration Release -p:Version="$VERSION" --output ./nupkgs
+        dotnet pack src/MinimalEndpoints.Generator/MinimalEndpoints.Generator.csproj --no-build --configuration Release -p:Version="$VERSION" --output ./nupkgs
+
+    - name: Verify packages
+      run: eng/verify-packages.sh ./nupkgs "$VERSION"
 
   publish:
     needs: build-and-test
@@ -39,31 +55,50 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+
+    # A published NuGet version cannot be replaced, so reject malformed tags and commits outside main.
+    - name: Resolve version from tag
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+          echo "::error::Tag '$TAG' is not a valid version, expected vMAJOR.MINOR.PATCH[-PRERELEASE]."
+          exit 1
+        fi
+        if ! git merge-base --is-ancestor HEAD origin/main; then
+          echo "::error::Tag '$TAG' does not point to a commit on main."
+          exit 1
+        fi
+        echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
 
     - name: Setup .NET
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
       with:
         dotnet-version: '8.0.x'
-
-    - name: Extract version from tag
-      id: version
-      run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+        global-json-file: global.json
 
     - name: Restore
       run: dotnet restore
 
     - name: Build
-      run: dotnet build --no-restore --configuration Release
+      run: dotnet build --no-restore --configuration Release -p:Version="$VERSION"
 
     - name: Test
       run: dotnet test --no-build --configuration Release --verbosity normal
 
     - name: Pack Abstractions
-      run: dotnet pack src/MinimalEndpoints.Abstractions/MinimalEndpoints.Abstractions.csproj --no-build --configuration Release -p:PackageVersion=${{ steps.version.outputs.VERSION }} --output ./nupkgs
+      run: dotnet pack src/MinimalEndpoints.Abstractions/MinimalEndpoints.Abstractions.csproj --no-build --configuration Release -p:Version="$VERSION" --output ./nupkgs
 
     - name: Pack Generator
-      run: dotnet pack src/MinimalEndpoints.Generator/MinimalEndpoints.Generator.csproj --no-build --configuration Release -p:PackageVersion=${{ steps.version.outputs.VERSION }} --output ./nupkgs
+      run: dotnet pack src/MinimalEndpoints.Generator/MinimalEndpoints.Generator.csproj --no-build --configuration Release -p:Version="$VERSION" --output ./nupkgs
+
+    - name: Verify packages
+      run: eng/verify-packages.sh ./nupkgs "$VERSION"
 
     - name: Push to NuGet
-      run: dotnet nuget push ./nupkgs/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+      env:
+        NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+      run: dotnet nuget push ./nupkgs/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
